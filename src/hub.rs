@@ -3,14 +3,53 @@
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 pub enum Out {
     Bin(Bytes),
     Text(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum VideoQuality {
+    #[default]
+    Auto,
+    Detail,
+    DataSaver,
+}
+
+impl VideoQuality {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "detail" => Some(Self::Detail),
+            "data-saver" => Some(Self::DataSaver),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Detail => "detail",
+            Self::DataSaver => "data-saver",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BufferedAbort {
+    VideoStarted,
+    DisplayChanged,
+    ByteLimit,
+}
+
+struct BufferedVideo {
+    remaining: AtomicUsize,
+    abort: watch::Sender<Option<BufferedAbort>>,
 }
 
 pub struct Inflight {
@@ -33,6 +72,9 @@ pub struct Client {
     /// Has received a keyframe since (re)starting video.
     pub started: AtomicBool,
     pub delay: Mutex<DelayEst>,
+    live: bool,
+    pub quality: Mutex<VideoQuality>,
+    buffered: Option<BufferedVideo>,
 }
 
 /// Send->ack delay tracking: `base` is the (slowly expiring) minimum, the excess over
@@ -52,6 +94,41 @@ pub struct RateEst {
 impl Client {
     pub fn send(&self, m: Out) {
         let _ = self.tx.send(m);
+    }
+
+    pub fn is_buffered(&self) -> bool {
+        self.buffered.is_some()
+    }
+
+    fn abort_buffered(&self, reason: BufferedAbort) {
+        if let Some(buffered) = &self.buffered {
+            self.video.store(false, Ordering::Relaxed);
+            buffered.abort.send_if_modified(|abort| {
+                if abort.is_some() {
+                    return false;
+                }
+                *abort = Some(reason);
+                true
+            });
+        }
+    }
+
+    /// Reserve a whole frame before queueing it, including any pending frames that
+    /// the HTTP handler has not consumed yet.
+    pub fn reserve_video_bytes(&self, bytes: usize) -> bool {
+        if let Some(buffered) = &self.buffered {
+            if buffered
+                .remaining
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(bytes)
+                })
+                .is_err()
+            {
+                self.abort_buffered(BufferedAbort::ByteLimit);
+                return false;
+            }
+        }
+        true
     }
 
     pub fn on_ack(&self, id: u32) {
@@ -301,8 +378,13 @@ impl Hub {
         self.waker.drain();
     }
 
-    pub fn add_client(&self, tx: mpsc::UnboundedSender<Out>) -> Arc<Client> {
-        let c = Arc::new(Client {
+    fn client(
+        &self,
+        tx: mpsc::UnboundedSender<Out>,
+        live: bool,
+        buffered: Option<BufferedVideo>,
+    ) -> Arc<Client> {
+        Arc::new(Client {
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             tx,
             video: AtomicBool::new(false),
@@ -321,9 +403,94 @@ impl Hub {
                 base_at: Instant::now(),
                 queue_ms: 0.0,
             }),
-        });
+            live,
+            quality: Mutex::new(VideoQuality::Auto),
+            buffered,
+        })
+    }
+
+    pub fn add_client(&self, tx: mpsc::UnboundedSender<Out>) -> Arc<Client> {
+        let c = self.client(tx, true, None);
         self.clients.lock().push(c.clone());
         c
+    }
+
+    pub fn add_recorder(&self, tx: mpsc::UnboundedSender<Out>) -> Arc<Client> {
+        let c = self.client(tx, false, None);
+        let mut clients = self.clients.lock();
+        for other in clients.iter() {
+            other.abort_buffered(BufferedAbort::VideoStarted);
+        }
+        c.video.store(true, Ordering::Relaxed);
+        clients.push(c.clone());
+        drop(clients);
+        self.wake();
+        c
+    }
+
+    pub fn add_buffered_recorder(
+        &self,
+        tx: mpsc::UnboundedSender<Out>,
+        limit: usize,
+    ) -> Option<(Arc<Client>, watch::Receiver<Option<BufferedAbort>>)> {
+        let stripes = self.stripes.lock();
+        let mut clients = self.clients.lock();
+        if stripes.len() != 1 || clients.iter().any(|c| c.video.load(Ordering::Relaxed)) {
+            return None;
+        }
+        let (abort, rx) = watch::channel(None);
+        let buffered = BufferedVideo {
+            remaining: AtomicUsize::new(limit),
+            abort,
+        };
+        let c = self.client(tx, false, Some(buffered));
+        c.video.store(true, Ordering::Relaxed);
+        clients.push(c.clone());
+        drop(clients);
+        drop(stripes);
+        self.wake();
+        Some((c, rx))
+    }
+
+    /// Complete capture before resuming other video. Admission and the last
+    /// abort check share the lock, so a live start cannot slip across them.
+    pub fn finish_buffered_recording(&self, c: &Client) -> Option<BufferedAbort> {
+        let mut clients = self.clients.lock();
+        clients.retain(|other| other.id != c.id);
+        let abort = c.buffered.as_ref().and_then(|b| *b.abort.borrow());
+        drop(clients);
+        self.wake();
+        abort
+    }
+
+    pub fn set_video(&self, c: &Client, on: bool) {
+        let clients = self.clients.lock();
+        if on && clients.iter().any(|other| other.id == c.id) {
+            for other in clients.iter() {
+                other.abort_buffered(BufferedAbort::VideoStarted);
+            }
+            c.inflight.lock().clear();
+            c.started.store(false, Ordering::Relaxed);
+            c.needs_keyframe.store(true, Ordering::Relaxed);
+        }
+        c.video.store(on, Ordering::Relaxed);
+        // Serialize this ack with frame publication. No later video frame may
+        // follow a pause ack, and the new keyframe follows the resume ack.
+        c.send(Out::Text(format!("{{\"t\":\"video-state\",\"on\":{on}}}")));
+        drop(clients);
+        self.wake();
+    }
+
+    /// A single live viewer can choose quality. A shared encoder with multiple
+    /// live viewers uses Auto, and old recording subscriptions have no vote.
+    pub fn live_quality(clients: &[Arc<Client>]) -> VideoQuality {
+        let mut live = clients
+            .iter()
+            .filter(|c| c.live && c.video.load(Ordering::Relaxed));
+        match (live.next(), live.next()) {
+            (Some(c), None) => *c.quality.lock(),
+            _ => VideoQuality::Auto,
+        }
     }
 
     pub fn remove_client(&self, id: u64) {
@@ -344,6 +511,7 @@ impl Hub {
     pub fn hello(&self) -> String {
         let mut m = self.hello_extra.lock().clone();
         m.insert("t".into(), "hello".into());
+        m.insert("qualityControls".into(), true.into());
         m.insert("w".into(), self.width.load(Ordering::Relaxed).into());
         m.insert("h".into(), self.height.load(Ordering::Relaxed).into());
         m.insert("stripes".into(), serde_json::json!(*self.stripes.lock()));
@@ -355,6 +523,10 @@ impl Hub {
     pub fn restart_clients(&self) {
         let hello = self.hello();
         for c in self.clients.lock().iter() {
+            if c.is_buffered() {
+                c.abort_buffered(BufferedAbort::DisplayChanged);
+                continue;
+            }
             c.inflight.lock().clear();
             c.started.store(false, Ordering::Relaxed);
             c.needs_keyframe.store(true, Ordering::Relaxed);
@@ -364,7 +536,9 @@ impl Hub {
 
     pub fn broadcast(&self, m: impl Fn() -> Out) {
         for c in self.clients.lock().iter() {
-            c.send(m());
+            if !c.is_buffered() {
+                c.send(m());
+            }
         }
     }
 
@@ -389,7 +563,11 @@ impl Hub {
         // Retire their subscriptions too: an old client ignoring close must not
         // stall flow control for the replacement connections.
         for client in self.clients.lock().drain(..) {
-            client.send(Out::Text("{\"t\":\"close\"}".into()));
+            if client.is_buffered() {
+                client.abort_buffered(BufferedAbort::DisplayChanged);
+            } else {
+                client.send(Out::Text("{\"t\":\"close\"}".into()));
+            }
         }
         Some(crate::mac::DisplayRequest { id, sender, ready })
     }

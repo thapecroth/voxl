@@ -1,6 +1,6 @@
 //! HTTP + WebSocket front end. Serves the embedded web client and the media/input socket.
 
-use crate::hub::{Client, Hub, Out};
+use crate::hub::{Client, Hub, Out, VideoQuality};
 use crate::input::InputEvent;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -200,6 +200,7 @@ async fn stats(State(s): State<AppState>) -> Response {
         "keyframes": st.keyframes.load(Ordering::Relaxed),
         "refines": st.refines.load(Ordering::Relaxed),
         "target_kbps": s.hub.target_kbps.load(Ordering::Relaxed),
+        "live_quality": Hub::live_quality(&s.hub.video_clients()).as_str(),
         "damage_events": crate::capture::DAMAGE_EVENTS.load(Ordering::Relaxed),
         "damage_wait_us_total": st.damage_wait_us.load(Ordering::Relaxed),
         "send_lat_us_total": st.send_lat_us.load(Ordering::Relaxed),
@@ -330,9 +331,9 @@ fn send_input(hub: &Hub, client: &Client, event: InputEvent) {
 }
 
 /// Commands a --read-only viewer may send: acks, video and audio on/off, keyframe
-/// requests and ping replies. Everything else acts on the desktop (input, clipboard,
+/// requests, viewing quality and ping replies. Everything else acts on the desktop (input, clipboard,
 /// microphone, resizing) and is dropped. The web client keeps the same list.
-const READ_ONLY_COMMANDS: &[&str] = &["a", "v", "au", "kf", "po"];
+const READ_ONLY_COMMANDS: &[&str] = &["a", "v", "au", "kf", "po", "q"];
 
 fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collections::VecDeque<u32>) {
     let (cmd, rest) = t.split_once(',').unwrap_or((t, ""));
@@ -402,15 +403,12 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
         "c" => input(InputEvent::Clipboard(crate::desktop::ClipContent::Text(
             rest.to_string(),
         ))),
-        "v" => {
-            let on = rest == "1";
-            c.video.store(on, Ordering::Relaxed);
-            if on {
-                c.inflight.lock().clear();
-                c.started.store(false, Ordering::Relaxed);
-                c.needs_keyframe.store(true, Ordering::Relaxed);
+        "v" => s.hub.set_video(c, rest == "1"),
+        "q" => {
+            if let Some(quality) = VideoQuality::parse(rest) {
+                *c.quality.lock() = quality;
+                s.hub.wake();
             }
-            s.hub.wake();
         }
         "au" => c.audio.store(rest == "1" && s.audio, Ordering::Relaxed),
         "mi" => {
@@ -482,6 +480,7 @@ mod tests {
         "k,65,0",
         "r",
         "c,text",
+        "q,detail",
         "v,1",
         "au,1",
         "mi,1",
@@ -530,6 +529,8 @@ mod tests {
         for c in ALL {
             handle_text(&s, &client, c, &mut rtts);
         }
+        handle_text(&s, &client, "q,detail,extra", &mut rtts);
+        assert_eq!(*client.quality.lock(), VideoQuality::Detail);
         let resized = hub.resize_req.lock().is_some();
         (
             input_rx.try_iter().count(),

@@ -10,6 +10,7 @@ import { createCursor } from './cursor';
 import { createFiles } from './files';
 import { setupKeyboard } from './keyboard';
 import { createMic } from './mic';
+import { createPlayback } from './playback';
 import { setupPointer } from './pointer';
 import { createResize } from './resize';
 import { setupToolbar } from './toolbar';
@@ -17,17 +18,17 @@ import { createVideo } from './video';
 import { createZoom } from './zoom';
 
 /**
- * Commands a read-only viewer sends: acks, video and audio on/off, keyframe requests
- * and ping replies. Anything else would act on the desktop (input, clipboard,
+ * Commands a read-only viewer sends: acks, video quality, video and audio on/off,
+ * keyframe requests and ping replies. Anything else would act on the desktop (input, clipboard,
  * microphone, resizing). The server accepts only these from read-only viewers too
  * (READ_ONLY_COMMANDS in server.rs), so a page that ignores the hello flag cannot
  * drive the desktop either; this keeps it from sending what would be dropped.
  */
-const READ_ONLY_COMMANDS = new Set(['a', 'v', 'au', 'kf', 'po']);
+const READ_ONLY_COMMANDS = new Set(['a', 'v', 'au', 'kf', 'po', 'q']);
 
 function blocksInput(app: App, command: string): boolean {
 	return (
-		(app.readOnly || !app.desk.w) &&
+		(app.readOnly || app.inputPaused || !app.desk.w) &&
 		!READ_ONLY_COMMANDS.has(command.split(',')[0])
 	);
 }
@@ -67,7 +68,7 @@ function main() {
 		},
 		sendBin: (type, bytes) => {
 			// The server drops every binary message from read-only viewers.
-			if (app.readOnly || !app.desk.w) return;
+			if (app.readOnly || app.inputPaused || !app.desk.w) return;
 			const msg = new Uint8Array(bytes.byteLength + 1);
 			msg[0] = type;
 			msg.set(bytes, 1);
@@ -79,6 +80,7 @@ function main() {
 		isMac: /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent),
 		remoteMac: false,
 		readOnly: false,
+		inputPaused: false,
 		inIframe: window !== window.top,
 		desk: { w: 0, h: 0 },
 		view: { scale: 1 },
@@ -101,11 +103,24 @@ function main() {
 		clipboard.flush();
 	};
 	const pointer = setupPointer(app, zoom, onInteract);
-	setupKeyboard(app, clipboard, onInteract);
+	const keyboard = setupKeyboard(app, clipboard, onInteract);
 	const updateDisplays = setupToolbar(app, video.layout, pointer.setTrackpad);
 	const files = createFiles(app);
 	const mic = createMic(app);
 	const resize = createResize(app);
+	const pad = el('pad');
+	const playback = createPlayback(app, (paused) => {
+		if (paused) {
+			keyboard.releaseAll();
+			pointer.interrupt();
+			files.close();
+		}
+		app.inputPaused = paused;
+		for (const target of [app.surface, app.kbd, app.tools, pad])
+			target.inert = paused;
+		audio.mute(paused);
+		if (!paused) resize.update();
+	});
 
 	const offscreen = canvas.transferControlToOffscreen();
 	post(
@@ -139,6 +154,12 @@ function main() {
 			case 'frames':
 				video.present(m.parts);
 				break;
+			case 'clip-paused':
+				void playback.paused();
+				break;
+			case 'live-frame':
+				playback.liveFrame();
+				break;
 			case 'hello':
 				app.desk.w = m.w;
 				app.desk.h = m.h;
@@ -151,12 +172,14 @@ function main() {
 				mic.setup(!!m.mic && !app.readOnly);
 				updateDisplays(m.displays);
 				resize.setup(m.resize);
+				playback.setup(!!m.qualityControls, (m.stripes?.length ?? 1) < 2);
 				statusEl.style.display = 'none';
 				break;
 			case 'status':
 				if (m.s === 'closed') {
 					app.desk.w = 0;
 					mic.stop();
+					playback.disconnect();
 					statusEl.style.display = '';
 					statusEl.textContent = 'Reconnecting…';
 				}
