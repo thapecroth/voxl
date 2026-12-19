@@ -134,6 +134,9 @@ nix build github:tembo/voxl#xvfb           # the patched Xvfb (see below)
 On NixOS, the flake's `overlays.default` adds `voxl` and `voxl-xvfb` to your nixpkgs, and
 `nix develop` in a checkout gives the same build shell as `nix-shell`, with Rust.
 
+On Linux with X11, the optional [window-share tools](contrib/window-share/) stream
+one selected window and provide a separate CLI for its accessible controls.
+
 Run it against an X display, then open the link it prints (`?stats` adds an FPS
 overlay):
 
