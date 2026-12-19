@@ -14,7 +14,8 @@ export function createResize(app: App) {
 	const override = Number(new URLSearchParams(location.search).get('scale'));
 
 	function send() {
-		if (!scale || !window.innerWidth || !window.innerHeight) return;
+		if (app.inputPaused || !scale || !window.innerWidth || !window.innerHeight)
+			return;
 		const s = override > 0 ? override : scale;
 		const w = Math.round(window.innerWidth * s);
 		const h = Math.round(window.innerHeight * s);
@@ -35,5 +36,5 @@ export function createResize(app: App) {
 		clearTimeout(timer);
 		timer = setTimeout(send, DEBOUNCE_MS);
 	});
-	return { setup };
+	return { setup, update: send };
 }

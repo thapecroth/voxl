@@ -24,7 +24,17 @@ let audioDecoder: AudioDecoder | null = null;
 let audioPort: MessagePort | null = null;
 let audioTs = 0;
 let wantVideo = true;
-let wantAudio = false;
+let audioMuted = false;
+let clipPaused = false;
+let resumingClip = false;
+let resumeAcknowledged = false;
+let videoStateSupport: boolean | undefined;
+interface VideoCommand {
+	on: boolean;
+	clipPaused: boolean;
+}
+const pendingVideo: VideoCommand[] = [];
+let latestVideo: VideoCommand | undefined;
 
 // The screen arrives as independent H.264 stripes, one decoder each. A frame is a
 // set of stripe updates sharing an id; frames are presented whole and in order.
@@ -38,6 +48,7 @@ interface StripeState {
 }
 interface PendingFrame {
 	need: number;
+	total: number;
 	got: StripeFrame[];
 	t0: number;
 }
@@ -80,16 +91,37 @@ function post(m: FromWorker, transfer: Transferable[] = []) {
 	self.postMessage(m, transfer);
 }
 
+function syncVideo() {
+	const on = wantVideo && !clipPaused;
+	resumeAcknowledged = on && videoStateSupport === false;
+	resetDecoder();
+	if (ws?.readyState !== WebSocket.OPEN) return;
+	const command = { on, clipPaused };
+	latestVideo = command;
+	if (videoStateSupport !== false) pendingVideo.push(command);
+	send(cmd.video(on));
+}
+
+function syncAudio() {
+	send(cmd.audio(!!audioPort && !audioMuted));
+}
+
 function connect() {
 	const sock = new WebSocket(url);
 	ws = sock;
 	sock.binaryType = 'arraybuffer';
 	sock.addEventListener('open', () => {
 		post({ t: 'status', s: 'open' });
-		send(cmd.video(wantVideo));
-		send(cmd.audio(wantAudio));
+		syncVideo();
+		syncAudio();
 	});
 	sock.addEventListener('close', () => {
+		resumingClip ||= clipPaused;
+		clipPaused = false;
+		resumeAcknowledged = false;
+		videoStateSupport = undefined;
+		latestVideo = undefined;
+		pendingVideo.length = 0;
 		post({ t: 'status', s: 'closed' });
 		resetDecoder();
 		setTimeout(connect, 1000);
@@ -99,7 +131,8 @@ function connect() {
 		const b = new Uint8Array(e.data);
 		switch (b[0]) {
 			case Bin.Video:
-				onVideo(b);
+				if (wantVideo && !clipPaused && (!resumingClip || resumeAcknowledged))
+					onVideo(b);
 				break;
 			case Bin.Audio:
 				onAudio(b);
@@ -131,7 +164,20 @@ function onText(s: string) {
 		} catch {}
 		return;
 	}
+	if (m.t === 'video-state') {
+		const command = pendingVideo.shift();
+		if (command && command === latestVideo && command.on === m.on) {
+			if (clipPaused && command.clipPaused) post({ t: 'clip-paused' });
+			if (resumingClip && m.on) resumeAcknowledged = true;
+		}
+		return;
+	}
 	if (m.t === 'hello' && canvas) {
+		videoStateSupport = !!m.qualityControls;
+		if (!videoStateSupport) {
+			pendingVideo.length = 0;
+			resumeAcknowledged = wantVideo && !clipPaused;
+		}
 		if (canvas.width !== m.w || canvas.height !== m.h) {
 			canvas.width = m.w;
 			canvas.height = m.h;
@@ -242,6 +288,15 @@ function flush() {
 					if (ctx && !noDraw) ctx.drawImage(g.frame, 0, g.y);
 					g.frame.close();
 				}
+			if (
+				resumingClip &&
+				resumeAcknowledged &&
+				f.got.length === f.total &&
+				f.total === layout.length
+			) {
+				resumingClip = false;
+				post({ t: 'live-frame' });
+			}
 		}
 		send(cmd.ack(id));
 		st.frames++;
@@ -255,7 +310,7 @@ function onVideo(b: Uint8Array) {
 	st.bytes += b.length;
 	let f = frames.get(h.frame);
 	if (!f) {
-		f = { need: h.parts, got: [], t0: performance.now() };
+		f = { need: h.parts, total: h.parts, got: [], t0: performance.now() };
 		frames.set(h.frame, f);
 		order.push(h.frame);
 		st.pipeMs += h.pipe / 10;
@@ -308,7 +363,7 @@ function onVideo(b: Uint8Array) {
 
 function onAudio(b: Uint8Array) {
 	const port = audioPort;
-	if (!port || typeof AudioDecoder === 'undefined') return;
+	if (audioMuted || !port || typeof AudioDecoder === 'undefined') return;
 	if (!audioDecoder) {
 		audioDecoder = new AudioDecoder({
 			output: (ad) => {
@@ -388,14 +443,26 @@ self.addEventListener('message', (e: MessageEvent<ToWorker>) => {
 		case 'video':
 			if (wantVideo !== m.on) {
 				wantVideo = m.on;
-				if (m.on) resetDecoder();
-				send(cmd.video(m.on));
+				if (!clipPaused) syncVideo();
 			}
+			break;
+		case 'clip-pause':
+			clipPaused = m.on;
+			resumingClip = !m.on;
+			syncVideo();
+			break;
+		case 'audio-mute':
+			audioMuted = m.on;
+			if (audioMuted) {
+				audioDecoder?.close();
+				audioDecoder = null;
+				audioPort?.postMessage(null, []);
+			}
+			syncAudio();
 			break;
 		case 'audioPort':
 			audioPort = m.port;
-			wantAudio = true;
-			send(cmd.audio(true));
+			syncAudio();
 			break;
 	}
 });

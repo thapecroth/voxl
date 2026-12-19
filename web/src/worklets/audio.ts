@@ -18,9 +18,14 @@ class PcmPlayer extends AudioWorkletProcessor {
 			(e: MessageEvent<{ port?: MessagePort }>) => {
 				const port = e.data.port;
 				if (!port) return;
-				port.addEventListener('message', (m: MessageEvent<PcmChunk>) =>
-					this.push(m.data)
-				);
+				port.addEventListener('message', (m: MessageEvent<PcmChunk | null>) => {
+					if (m.data) this.push(m.data);
+					else {
+						this.fill = 0;
+						this.rd = this.wr;
+						this.priming = true;
+					}
+				});
 				// Unlike assigning onmessage, addEventListener doesn't start a port.
 				port.start();
 			}

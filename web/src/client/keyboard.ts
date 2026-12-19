@@ -147,6 +147,8 @@ export function setupKeyboard(
 	}
 	function releaseAll() {
 		down.clear();
+		if (pendingPaste) clearTimeout(pendingPaste.timer);
+		pendingPaste = null;
 		send(cmd.releaseAll);
 	}
 	function flushPaste() {
@@ -216,6 +218,7 @@ export function setupKeyboard(
 	// that can be the canvas while kbd has focus. A kbd-only listener then misses the
 	// paste and the shortcut pastes the stale remote clipboard.
 	window.addEventListener('paste', (e) => {
+		if (app.inputPaused) return;
 		const t = e.target;
 		if (
 			t !== kbd &&

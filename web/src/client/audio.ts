@@ -5,6 +5,8 @@ import type { App } from './app';
 export function createAudio(app: App) {
 	let started = false;
 	let ac: AudioContext | null = null;
+	let gain: GainNode | null = null;
+	let muted = false;
 
 	/** Starts (or resumes) playback; browsers only allow it after a user gesture. */
 	async function start() {
@@ -20,7 +22,9 @@ export function createAudio(app: App) {
 			const node = new AudioWorkletNode(ac, 'pcm-player', {
 				outputChannelCount: [2],
 			});
-			node.connect(ac.destination);
+			gain = ac.createGain();
+			gain.gain.value = muted ? 0 : 1;
+			node.connect(gain).connect(ac.destination);
 			const ch = new MessageChannel();
 			node.port.postMessage({ port: ch.port2 }, [ch.port2]);
 			app.post({ t: 'audioPort', port: ch.port1 }, [ch.port1]);
@@ -29,5 +33,10 @@ export function createAudio(app: App) {
 			console.warn('[voxl] audio unavailable', err);
 		}
 	}
-	return { start };
+	function mute(on: boolean) {
+		muted = on;
+		if (gain) gain.gain.value = muted ? 0 : 1;
+		app.post({ t: 'audio-mute', on });
+	}
+	return { start, mute };
 }

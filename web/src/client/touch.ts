@@ -220,5 +220,14 @@ export function createTouch(app: App, hooks: Hooks) {
 		if (mode === 'drag') send(cmd.button(1, false));
 		mode = pts.size ? 'done' : null;
 	}
-	return { down, move, up, cancel, setTrackpad };
+	function interrupt() {
+		clearTimeout(timer);
+		for (const id of pts.keys())
+			if (app.surface.hasPointerCapture(id))
+				app.surface.releasePointerCapture(id);
+		pts.clear();
+		mode = null;
+		lastTap.t = -Infinity;
+	}
+	return { down, move, up, cancel, setTrackpad, interrupt };
 }

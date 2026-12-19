@@ -27,6 +27,7 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 	/** The pointer's desktop position (fractional in trackpad mode); null until it moves. */
 	let pos: { x: number; y: number } | null = null;
 	let trackpad = false;
+	let capturedMouse: number | null = null;
 
 	function toDesk(p: { clientX: number; clientY: number }): [number, number] {
 		const r = surface.getBoundingClientRect();
@@ -121,6 +122,7 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 		move(e);
 		try {
 			surface.setPointerCapture(e.pointerId);
+			capturedMouse = e.pointerId;
 		} catch {}
 		send(cmd.button(BUTTONS[e.button] || 1, true));
 	});
@@ -136,6 +138,9 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 	surface.addEventListener('pointercancel', (e) => {
 		if (e.pointerType === 'touch') touch.cancel(e);
 		else send(cmd.releaseAll);
+	});
+	surface.addEventListener('lostpointercapture', (e) => {
+		if (capturedMouse === e.pointerId) capturedMouse = null;
 	});
 	// The touch captures the pointer to the surface, so its other events come there.
 	pad.addEventListener('pointerdown', (e) => {
@@ -159,6 +164,13 @@ export function setupPointer(app: App, zoom: Zoom, onInteract: () => void) {
 	);
 
 	return {
+		interrupt() {
+			touch.interrupt();
+			if (capturedMouse !== null && surface.hasPointerCapture(capturedMouse))
+				surface.releasePointerCapture(capturedMouse);
+			capturedMouse = null;
+			sx = sy = 0;
+		},
 		/** Touch moves a cursor like a laptop's trackpad (touch.ts) instead of pointing. */
 		setTrackpad(on: boolean) {
 			trackpad = on;

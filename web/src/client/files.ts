@@ -557,6 +557,7 @@ export function createFiles(app: App) {
 	window.addEventListener('dragenter', (e) => {
 		if (!hasFiles(e)) return;
 		e.preventDefault();
+		if (app.inputPaused) return;
 		if (cfg?.upload && ++depth === 1) {
 			dropHint(e);
 			drop.classList.add('show');
@@ -565,8 +566,9 @@ export function createFiles(app: App) {
 	window.addEventListener('dragover', (e) => {
 		if (!hasFiles(e)) return;
 		e.preventDefault();
-		e.dataTransfer!.dropEffect = cfg?.upload ? 'copy' : 'none';
-		if (cfg?.upload) dropHint(e);
+		const allowed = cfg?.upload && !app.inputPaused;
+		e.dataTransfer!.dropEffect = allowed ? 'copy' : 'none';
+		if (allowed) dropHint(e);
 	});
 	window.addEventListener('dragleave', (e) => {
 		if (hasFiles(e) && --depth <= 0) {
@@ -579,7 +581,7 @@ export function createFiles(app: App) {
 		e.preventDefault();
 		depth = 0;
 		drop.classList.remove('show', 'passthrough');
-		if (!cfg?.upload) return;
+		if (!cfg?.upload || app.inputPaused) return;
 		// Entries must be taken during the event; the walk can finish afterwards.
 		const entries: FileSystemEntry[] = [];
 		const plain: Picked[] = [];
@@ -603,5 +605,5 @@ export function createFiles(app: App) {
 		);
 	});
 
-	return { setup };
+	return { setup, close };
 }

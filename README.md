@@ -30,6 +30,23 @@ one step (see [Usage](#usage)).
 Open the link it prints. On a Mac or a Windows PC, `voxl` streams that machine's own
 screen instead; see [macOS](#macos) and [Windows](#windows).
 
+### Stream quality and buffered playback
+
+Open **Quality** in the viewer toolbar and choose **Auto** for adaptive live
+streaming, **Detail** for sharper live video, or **Data saver** to use less
+bandwidth. The shared live encoder uses Auto while several viewers are receiving
+video.
+
+Use **Buffer clip** to capture up to the next 10 seconds in higher detail. Voxl
+pauses your live stream and downloads the clip before playback, so a slow connection
+can trade waiting time for picture quality. The clip is video only. Desktop input is
+available when the live picture returns. Detailed capture needs exclusive use of
+the encoder and a single-stripe stream. A viewer who starts live video during
+capture interrupts it.
+
+Click **Go Live** during capture, download, or playback to return to the current
+desktop. The running desktop continues while you watch the clip.
+
 ## Benchmarks
 
 https://github.com/user-attachments/assets/acdf3f31-64fc-4acf-b5c5-ff173d7100a8
@@ -235,9 +252,11 @@ id=$(curl -u ":$VOXL_PASSWORD" -s -X POST localhost:6901/record/start | jq .id)
 curl -u ":$VOXL_PASSWORD" -o clip.mp4 -X POST "localhost:6901/record/stop?id=$id"
 ```
 
-A recording is the H.264 voxl already sends to viewers, saved as MP4 without encoding
-it again, so it costs no extra CPU. It doesn't include the cursor (viewers draw it), and
-a resize ends it.
+A standard recording is the H.264 voxl already sends to viewers, saved as MP4
+without encoding it again. It doesn't include the cursor (viewers draw it), and a
+resize ends it. For buffered playback, `GET /record?seconds=10&quality=detail`
+captures a higher-detail clip of up to 10 seconds and 16 MiB. The endpoint returns
+HTTP 409 if a live viewer or another recording needs the encoder.
 
 `/wait` returns when the screen settles or changes, so an agent doesn't have to sleep
 after every action and hope it was long enough:

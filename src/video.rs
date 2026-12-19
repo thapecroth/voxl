@@ -4,7 +4,7 @@ use crate::capture::{Band, Capturer};
 use crate::convert::I420;
 use crate::encoder::{Encoded, Encoder, EncoderConfig, Planes};
 use crate::hub::wait_any;
-use crate::hub::{Hub, Inflight, Out};
+use crate::hub::{Hub, Inflight, Out, VideoQuality};
 use bytes::Bytes;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -44,6 +44,9 @@ struct Job {
     mb_dirty: Option<Arc<Vec<u8>>>,
     captured_at: Instant,
     marker_ms: i64,
+    quality: VideoQuality,
+    /// An exclusive buffered frame is only for this recording subscription.
+    buffered: Option<u64>,
 }
 
 fn union(a: Option<Band>, b: Band) -> Band {
@@ -221,10 +224,10 @@ fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
     }
     *hub.stripes.lock() = layout;
     let hub2 = hub.clone();
-    let (crf, po_crf) = (cfg.crf, cfg.paintover_crf);
+    let encode_cfg = cfg.clone();
     let encode = std::thread::Builder::new()
         .name("encode".into())
-        .spawn(move || encode_loop(stripes, job_rx, ret_tx, hub2, crf, po_crf))
+        .spawn(move || encode_loop(stripes, job_rx, ret_tx, hub2, encode_cfg))
         .unwrap();
     #[cfg(target_os = "macos")]
     {
@@ -549,6 +552,9 @@ fn capture_loop(
     let mut rc = RateCtl::new(cfg.max_kbps as f64, cfg.min_kbps as f64);
     hub.target_kbps.store(rc.target as u32, Ordering::Relaxed);
     let mut had_clients = false;
+    let mut observed_buffered = None;
+    let mut queued_buffered = None;
+    let mut queued_quality = VideoQuality::Auto;
     let mut full_next = true;
     let mut refiner = Refiner::new(w.div_ceil(16) * h.div_ceil(16), w.div_ceil(16));
     let debug_marker = std::env::var("VOXL_DEBUG_MARKER").is_ok();
@@ -590,19 +596,28 @@ fn capture_loop(
             pool[i] = Some(b);
         }
         let clients = hub.video_clients();
+        let buffered = clients.iter().find(|c| c.is_buffered()).map(|c| c.id);
+        if (clients.is_empty() && had_clients)
+            || (observed_buffered.is_some() && buffered.is_none())
+        {
+            rc = RateCtl::new(cfg.max_kbps as f64, cfg.min_kbps as f64);
+            hub.target_kbps.store(rc.target as u32, Ordering::Relaxed);
+        }
+        observed_buffered = buffered;
         if clients.is_empty() {
-            if had_clients {
-                rc = RateCtl::new(cfg.max_kbps as f64, cfg.min_kbps as f64);
-                hub.target_kbps.store(rc.target as u32, Ordering::Relaxed);
-            }
             had_clients = false;
             wait_any(&[cap.fd(), hub.waker.waitable()], 500);
             continue;
         }
-        rc.update(&hub, &clients);
-        let want_key = clients
-            .iter()
-            .any(|c| c.needs_keyframe.load(Ordering::Relaxed));
+        if buffered.is_none() {
+            rc.update(&hub, &clients);
+        }
+        let quality = Hub::live_quality(&clients);
+        let want_key = buffered != queued_buffered
+            || quality != queued_quality
+            || clients
+                .iter()
+                .any(|c| c.needs_keyframe.load(Ordering::Relaxed));
         if !had_clients {
             had_clients = true;
             // Our shm copy may be stale: re-grab everything once.
@@ -784,6 +799,8 @@ fn capture_loop(
         };
         last_capture = t0;
         next_idx = 1 - idx;
+        queued_buffered = buffered;
+        queued_quality = quality;
         if job_tx
             .send(Job {
                 buf,
@@ -795,6 +812,8 @@ fn capture_loop(
                 band,
                 captured_at: origin,
                 marker_ms,
+                quality,
+                buffered,
             })
             .is_err()
         {
@@ -847,6 +866,7 @@ struct StripeJob {
     buf: SendPtr<I420>,
     ts: i64,
     force_idr: bool,
+    boost_keyframe: bool,
     /// A paint-over or refinement pass (`crf` is the paint-over CRF).
     paintover: bool,
     crf: f32,
@@ -1059,7 +1079,7 @@ fn stripe_worker(
         } else {
             job.crf
         };
-        if job.force_idr {
+        if job.force_idr && job.boost_keyframe {
             // A keyframe is what a new viewer sees first; don't starve it to the
             // steady-state frame budget (up to ~8 frames' worth at 4x the cap).
             let boost = job.cap.saturating_mul(4).max(16_000);
@@ -1168,13 +1188,52 @@ fn stripe_worker(
     }
 }
 
+fn frame_quality(
+    cfg: &VideoConfig,
+    quality: VideoQuality,
+    buffered: bool,
+    paintover: bool,
+    stripes: usize,
+    target: u32,
+) -> (f32, u32) {
+    let crf = if paintover {
+        cfg.paintover_crf
+    } else {
+        cfg.crf
+    };
+    if buffered {
+        // A downloaded clip has no live network congestion feedback. Use a
+        // sharper setting and its own budget, limited by the server ceiling.
+        let cap = cfg.max_kbps.clamp(1, 10_000);
+        return ((crf - 5.0).clamp(0.0, 51.0), cap);
+    }
+    // Preserve the existing Auto settings, including the ability for a stripe
+    // to borrow from static regions and to sharpen quickly after motion.
+    let share =
+        ((target as u64 * 2) / stripes as u64).max(target as u64 / stripes as u64 + 1) as u32;
+    let cap = if paintover {
+        share.saturating_mul(2)
+    } else {
+        share
+    };
+    let max = cfg.max_kbps.max(1);
+    match quality {
+        VideoQuality::Auto => (crf, cap),
+        VideoQuality::Detail => ((crf - 3.0).clamp(0.0, 51.0), cap),
+        VideoQuality::DataSaver => {
+            let target = (u64::from(target) * 55 / 100) as u32;
+            let cap = target.clamp(cfg.min_kbps.min(max), max) / stripes as u32;
+            ((crf + 6.0).clamp(0.0, 51.0), cap.max(1))
+        }
+    }
+}
+
 fn encode_loop(
     stripes_in: Vec<Stripe>,
     rx: mpsc::Receiver<Job>,
     ret: mpsc::Sender<(usize, Box<I420>)>,
     hub: Arc<Hub>,
-    crf: f32,
-    po_crf: f32,
+    cfg: VideoConfig,
 ) {
     let epoch = Instant::now();
     let mut frame_id: u32 = 0;
@@ -1214,25 +1273,26 @@ fn encode_loop(
             continue;
         }
         let target = hub.target_kbps.load(Ordering::Relaxed);
-        let want_crf = if job.paintover { po_crf } else { crf };
-        // Each stripe may use up to twice its area share of the budget; the delay-based
-        // controller reins the total in if several stripes move at once.
-        let share = ((target as u64 * 2) / n as u64).max(target as u64 / n as u64 + 1) as u32;
+        let (want_crf, cap) = frame_quality(
+            &cfg,
+            job.quality,
+            job.buffered.is_some(),
+            job.paintover,
+            n,
+            target,
+        );
         let ts = job.captured_at.duration_since(epoch).as_millis() as i64;
         // Persistent per-stripe workers keep each encoder's state warm in one core's cache.
         let buf_ptr = SendPtr(&*job.buf as *const I420);
         let mut pending = 0;
         for (i, &on) in selected.iter().enumerate() {
             if on {
-                let cap = if job.paintover {
-                    share.saturating_mul(2)
-                } else {
-                    share
-                };
                 let _ = workers[i].0.send(StripeJob {
                     buf: buf_ptr,
                     ts,
                     force_idr: job.force_idr,
+                    boost_keyframe: job.buffered.is_none()
+                        && job.quality != VideoQuality::DataSaver,
                     paintover: job.paintover,
                     crf: want_crf,
                     cap,
@@ -1301,17 +1361,31 @@ fn encode_loop(
                 out[12] = nparts;
                 out[13] = 0;
                 out[14..16].copy_from_slice(&(stripes[i].0 as u16).to_be_bytes());
-                Bytes::from(out)
+                if job.buffered.is_some() {
+                    // The worker reserves 64 KiB even for small delta frames.
+                    // Retain only actual bytes so the recorded budget bounds memory.
+                    Bytes::from(out.into_boxed_slice())
+                } else {
+                    Bytes::from(out)
+                }
             })
             .collect();
         let now = Instant::now();
-        for c in hub.video_clients() {
+        let clients = hub.clients.lock();
+        for c in clients.iter() {
+            let buffered = c.is_buffered().then_some(c.id);
+            if !c.video.load(Ordering::Relaxed) || job.buffered != buffered {
+                continue;
+            }
             if !c.started.load(Ordering::Relaxed) {
                 if !all_key {
                     continue;
                 }
                 c.started.store(true, Ordering::Relaxed);
                 c.inflight.lock().clear();
+            }
+            if !c.reserve_video_bytes(total) {
+                continue;
             }
             {
                 let mut q = c.inflight.lock();
@@ -1331,6 +1405,7 @@ fn encode_loop(
                 c.send(Out::Bin(m.clone()));
             }
         }
+        drop(clients);
         hub.stats.send_lat_us.fetch_add(
             job.captured_at.elapsed().as_micros() as u64,
             Ordering::Relaxed,

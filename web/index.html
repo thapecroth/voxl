@@ -162,6 +162,8 @@
 				display: flex;
 				gap: 2px;
 				padding: 2px;
+				box-sizing: border-box;
+				max-width: calc(100% - 16px);
 				z-index: 3;
 				opacity: 0;
 				transition: opacity 0.1s;
@@ -176,7 +178,9 @@
 				-webkit-backdrop-filter: blur(30px);
 			}
 			#tools.show,
-			#tools.menu-open {
+			#tools.menu-open,
+			#tools.quality-open,
+			#tools:focus-within {
 				opacity: 1;
 				pointer-events: auto;
 			}
@@ -184,11 +188,125 @@
 				top: auto;
 				bottom: 12px;
 			}
+			#tools[inert] {
+				visibility: hidden;
+			}
+
+			#quality-btn {
+				height: 28px;
+				padding: 0 8px;
+				background: transparent;
+				color: var(--text-default);
+				font-family: var(--font);
+			}
+			#quality-btn:hover,
+			#quality-btn[aria-expanded='true'] {
+				background: var(--state-hover);
+			}
+			#quality-menu:not([hidden]) {
+				position: absolute;
+				top: calc(100% + 8px);
+				right: 0;
+				display: grid;
+				gap: 10px;
+				width: min(228px, calc(100vw - 16px));
+				box-sizing: border-box;
+				padding: 12px;
+				border-radius: 12px;
+				background: var(--surface-secondary);
+				color: var(--text-title);
+				font: 500 13px/1.4 var(--font);
+				box-shadow: var(--shadow-lg);
+			}
+			#quality-menu label {
+				display: grid;
+				gap: 4px;
+			}
+			#quality-menu select {
+				min-height: 32px;
+				padding: 4px 8px;
+				border: 1px solid var(--border-default);
+				border-radius: 8px;
+				background: var(--surface-raised);
+				color: inherit;
+				color-scheme: dark;
+				font: inherit;
+			}
+			#quality-menu select:focus-visible {
+				outline: none;
+				box-shadow: var(--focus-ring);
+			}
+			#quality-menu .btn,
+			#go-live {
+				justify-content: center;
+				height: 32px;
+				padding: 0 10px;
+			}
+			#quality-menu p {
+				margin: -4px 0 0;
+				color: var(--text-default);
+			}
+			#tools.touch #quality-menu {
+				top: auto;
+				bottom: calc(100% + 8px);
+			}
+			#tools.touch #quality-btn,
+			#tools.touch #quality-menu .btn,
+			#tools.touch #quality-menu select {
+				min-height: 40px;
+			}
+			#tools > .ib,
+			#quality-picker {
+				flex: none;
+			}
+
+			#buffered-clip {
+				position: fixed;
+				inset: 0;
+				z-index: 7;
+				width: 100%;
+				height: 100%;
+				background: #000;
+				object-fit: contain;
+			}
+			#playback-bar:not([hidden]) {
+				position: fixed;
+				top: max(8px, env(safe-area-inset-top, 0px));
+				left: 50%;
+				z-index: 8;
+				transform: translateX(-50%);
+				display: flex;
+				align-items: center;
+				gap: 10px;
+				max-width: min(440px, calc(100% - 16px));
+				width: max-content;
+				box-sizing: border-box;
+				padding: 4px 4px 4px 10px;
+				border-radius: 12px;
+				background: var(--surface-raised);
+				color: var(--text-title);
+				font: 520 13px/1.35 var(--font);
+				box-shadow: var(--shadow-lg);
+			}
+			#go-live {
+				flex: none;
+			}
+			#buffer-clip:disabled,
+			#go-live[aria-disabled='true'] {
+				opacity: 0.65;
+				cursor: default;
+			}
+			@media (pointer: coarse) {
+				#go-live {
+					height: 44px;
+				}
+			}
 
 			/* Display picker: the app's Select, with a ghost trigger like the composer's pickers. */
 			#display-picker {
 				position: relative;
 				display: flex;
+				min-width: 0;
 			}
 			#display-picker[hidden],
 			#display-menu[hidden] {
@@ -196,7 +314,7 @@
 			}
 			#display-btn {
 				height: 28px;
-				max-width: 180px;
+				max-width: min(180px, 100%);
 				border: 0;
 				padding: 0 4px;
 				border-radius: 8px;
@@ -242,6 +360,14 @@
 			#tools.touch #display-btn {
 				height: 40px;
 				padding: 0 8px;
+			}
+			@media (max-width: 340px) {
+				#tools.touch #display-btn {
+					padding: 0 4px;
+				}
+				#tools.touch #display-btn .chev {
+					display: none;
+				}
 			}
 			#display-menu {
 				position: absolute;
@@ -814,6 +940,37 @@
 			tabindex="-1"
 			aria-hidden="true"></textarea>
 		<div id="tools">
+			<div id="quality-picker" hidden>
+				<button
+					id="quality-btn"
+					class="btn"
+					type="button"
+					aria-controls="quality-menu"
+					aria-expanded="false">
+					Quality
+				</button>
+				<div id="quality-menu" hidden>
+					<label>
+						Live quality
+						<select id="live-quality">
+							<option value="auto">Auto</option>
+							<option value="detail">Detail</option>
+							<option value="data-saver">Data saver</option>
+						</select>
+					</label>
+					<button
+						id="buffer-clip"
+						class="btn primary"
+						type="button"
+						aria-describedby="buffer-clip-hint">
+						Buffer clip
+					</button>
+					<p id="buffer-clip-hint">
+						Download up to 10 seconds of silent, high-detail video before
+						playback.
+					</p>
+				</div>
+			</div>
 			<div id="display-picker" hidden>
 				<button
 					id="display-btn"
@@ -946,6 +1103,19 @@
 						stroke-linejoin="round" />
 				</svg>
 			</button>
+		</div>
+		<video
+			id="buffered-clip"
+			aria-label="Buffered clip"
+			controls
+			controlslist="nofullscreen nodownload noremoteplayback"
+			disablepictureinpicture
+			playsinline
+			muted
+			hidden></video>
+		<div id="playback-bar" hidden>
+			<span id="playback-status" role="status"></span>
+			<button id="go-live" class="btn primary" type="button">Go Live</button>
 		</div>
 		<div id="files" role="dialog" aria-label="Files">
 			<header>

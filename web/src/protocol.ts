@@ -24,6 +24,8 @@ export const Bin = {
 /** A horizontal band of the screen encoded as its own H.264 stream: [y, height]. */
 export type Stripe = [y: number, h: number];
 
+export type Quality = 'auto' | 'detail' | 'data-saver';
+
 export interface FilesConfig {
 	drop?: boolean;
 	upload: boolean;
@@ -44,6 +46,7 @@ export interface Hello {
 	files?: FilesConfig;
 	/** The server only shows the desktop: the viewer cannot send input. */
 	readOnly?: boolean;
+	qualityControls?: boolean;
 	/** Dynamic resolution: desktop pixels per CSS pixel of the viewer's window. */
 	resize?: { scale: number };
 	/** macOS: one shared display, selected by its CoreGraphics ID. */
@@ -56,6 +59,7 @@ export type ServerMessage =
 	| { t: 'ping'; s: number }
 	| { t: 'clip'; d: string }
 	| { t: 'mic'; on: boolean }
+	| { t: 'video-state'; on: boolean }
 	| { t: 'close' };
 
 /** Text commands to the server. */
@@ -69,6 +73,7 @@ export const cmd = {
 	releaseAll: 'r',
 	clipboard: (text: string) => `c,${text}`,
 	video: (on: boolean) => `v,${on ? 1 : 0}`,
+	quality: (quality: Quality) => `q,${quality}`,
 	audio: (on: boolean) => `au,${on ? 1 : 0}`,
 	mic: (on: boolean) => `mi,${on ? 1 : 0}`,
 	/** Ask for a desktop of this size (dynamic resolution). */
@@ -125,12 +130,17 @@ export interface Stats {
 /** Worker -> page. Server messages other than ping and close are forwarded as is. */
 export type FromWorker =
 	| { t: 'frames'; parts: StripeFrame[] }
+	| { t: 'clip-paused' }
+	| { t: 'live-frame' }
 	| { t: 'status'; s: 'open' | 'closed' }
 	| { t: 'cursor'; buf: ArrayBuffer }
 	| { t: 'clipImage'; buf: ArrayBuffer }
 	| { t: 'log'; s: string }
 	| Stats
-	| Exclude<ServerMessage, { t: 'ping' } | { t: 'close' }>;
+	| Exclude<
+			ServerMessage,
+			{ t: 'ping' } | { t: 'close' } | { t: 'video-state' }
+	  >;
 
 /** Page -> worker. */
 export type ToWorker =
@@ -138,6 +148,8 @@ export type ToWorker =
 	| { t: 'send'; d: string }
 	| { t: 'sendBin'; d: ArrayBuffer }
 	| { t: 'video'; on: boolean }
+	| { t: 'clip-pause'; on: boolean }
+	| { t: 'audio-mute'; on: boolean }
 	| { t: 'audioPort'; port: MessagePort };
 
 /** Worker -> desktop audio worklet: one decoded chunk, planar. */
