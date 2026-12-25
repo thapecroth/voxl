@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Share a selected X11 window through a private, read-only Voxl display."""
+
+import argparse
+import ast
+import base64
+from contextlib import ExitStack
+from dataclasses import dataclass
+from http.client import HTTPConnection, HTTPException
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import select
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from x11_owner import owner_pid
+
+
+ROOT = Path(__file__).resolve().parent
+CAPTURE = ROOT / "build/voxl-window-capture"
+ACTIONS = ROOT / "voxl-window"
+LOOPBACK = "127.0.0.1"
+
+
+@dataclass(frozen=True)
+class Window:
+    xid: str
+    width: int
+    height: int
+    pid: int | None
+    title: str | None
+
+
+def window_id(value):
+    try:
+        xid = int(value, 0)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected an X11 window ID") from exc
+    if not 0 < xid <= 0xFFFFFFFF:
+        raise argparse.ArgumentTypeError("expected a nonzero X11 window ID")
+    return hex(xid)
+
+
+def parse_title(properties):
+    for key in ("_NET_WM_NAME", "WM_NAME"):
+        match = re.search(rf"^{key}\s*=\s*(\".*\")$", properties, re.MULTILINE)
+        if match:
+            try:
+                title = ast.literal_eval(match[1])
+            except (ValueError, SyntaxError):
+                continue
+            if isinstance(title, str) and title and "\x00" not in title:
+                return title
+    return None
+
+
+def window_title(xid):
+    properties = subprocess.check_output(
+        ["xprop", "-notype", "-id", xid, "_NET_WM_NAME", "WM_NAME"],
+        env=dict(os.environ, LC_ALL="C.UTF-8"), text=True, timeout=5, stdin=subprocess.DEVNULL,
+    )
+    return parse_title(properties)
+
+
+def require_unique_window(window):
+    env = dict(os.environ, LC_ALL="C.UTF-8")
+    result = subprocess.check_output(
+        ["xprop", "-root", "-notype", "_NET_CLIENT_LIST"],
+        env=env, text=True, stdin=subprocess.DEVNULL, timeout=5,
+    )
+    if "window id #" in result:
+        candidates = re.findall(r"0x[0-9a-fA-F]+", result)
+    else:
+        # A bare X display has no window manager to publish an EWMH client list.
+        result = subprocess.check_output(
+            ["xwininfo", "-root", "-children"], env=env, text=True,
+            stdin=subprocess.DEVNULL, timeout=5,
+        )
+        candidates = re.findall(r"^\s+(0x[0-9a-fA-F]+)\s", result, re.MULTILINE)
+    matches = {
+        int(candidate, 16) for candidate in candidates
+        if owner_pid(int(candidate, 16)) == window.pid and window_title(candidate) == window.title
+    }
+    if matches != {int(window.xid, 16)}:
+        raise RuntimeError("Choose a uniquely titled top-level window for actions, or use --view-only.")
+
+
+def inspect_window(selected):
+    query_env = dict(os.environ, LC_ALL="C.UTF-8")
+    command = ["xwininfo", "-stats"]
+    if selected:
+        command.extend(["-id", selected])
+    else:
+        print("Click the X11 window to share.", flush=True)
+    attrs = subprocess.check_output(command, env=query_env, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    xid = re.search(r"Window id:\s*(0x[0-9a-f]+)", attrs, re.IGNORECASE)
+    width = re.search(r"^\s*Width:\s*(\d+)\s*$", attrs, re.MULTILINE)
+    height = re.search(r"^\s*Height:\s*(\d+)\s*$", attrs, re.MULTILINE)
+    if not xid or not width or not height:
+        raise RuntimeError("Could not identify the selected X11 window.")
+    return Window(xid[1], int(width[1]), int(height[1]), owner_pid(int(xid[1], 16)),
+                  window_title(xid[1]))
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=4)
+
+
+def start(stack, args, env, log, marker=None):
+    child = subprocess.Popen(
+        args, env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if marker else log, stderr=log,
+    )
+    stack.callback(stop, child)
+    if marker:
+        assert child.stdout is not None
+        stack.callback(child.stdout.close)
+        readable, _, _ = select.select([child.stdout], [], [], 10)
+        if not readable or child.stdout.readline().strip() != marker:
+            raise RuntimeError(f"{Path(args[0]).name} did not report readiness for this window.")
+    return child
+
+
+def wait_until_ready(process, condition, name):
+    for _ in range(80):
+        if process.poll() is not None:
+            raise RuntimeError(f"{name} exited during startup.")
+        if condition():
+            return
+        time.sleep(0.075)
+    raise RuntimeError(f"{name} did not become ready.")
+
+
+def start_display(stack, runtime, window, log):
+    for number in range(230, 300):
+        if not Path(f"/tmp/.X11-unix/X{number}").exists() and not Path(f"/tmp/.X{number}-lock").exists():
+            break
+    else:
+        raise RuntimeError("No Xvfb display number is available.")
+    display = f":{number}"
+    authority = runtime / "Xauthority"
+    authority.touch(mode=0o600)
+    subprocess.run(
+        ["xauth", "-q", "-f", str(authority)],
+        input=f"add {display} MIT-MAGIC-COOKIE-1 {secrets.token_hex(16)}\n",
+        text=True, stdout=log, stderr=log, check=True, timeout=5,
+    )
+    width = max(32, (window.width + 1) & ~1)
+    height = max(32, (window.height + 1) & ~1)
+    env = dict(os.environ, DISPLAY=display, XAUTHORITY=str(authority), XDG_RUNTIME_DIR=str(runtime))
+    # Use an independent display with no window manager or attached applications.
+    display_process = start(
+        stack, ["Xvfb", display, "-screen", "0", f"{width}x{height}x24", "-auth",
+                str(authority), "-nolisten", "tcp", "-shmem"], env, log,
+    )
+    lock = Path(f"/tmp/.X{number}-lock")
+    socket = Path(f"/tmp/.X11-unix/X{number}")
+
+    def ready():
+        try:
+            if lock.read_text(encoding="ascii").strip() != str(display_process.pid):
+                return False
+            info = socket.lstat()
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+                return False
+        except (OSError, UnicodeError):
+            return False
+        return subprocess.run(["xdpyinfo"], env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=2).returncode == 0
+
+    wait_until_ready(display_process, ready, "Xvfb")
+    return env, display_process
+
+
+def status(port, auth=None):
+    connection = HTTPConnection(LOOPBACK, port, timeout=1)
+    try:
+        connection.request("GET", "/", headers={"Authorization": auth} if auth else {})
+        return connection.getresponse().status
+    except (OSError, HTTPException):
+        return None
+    finally:
+        connection.close()
+
+
+def share(args):
+    voxl = shutil.which(args.voxl)
+    if voxl is None:
+        raise RuntimeError("Install voxl on PATH or supply its executable with --voxl.")
+    if not os.access(CAPTURE, os.X_OK):
+        raise RuntimeError("Build the window capture helper with make in contrib/window-share.")
+    if not os.environ.get("DISPLAY"):
+        raise RuntimeError("Start the share in the X11 session that owns the window.")
+    window = inspect_window(args.window)
+    if not args.view_only and not (window.pid and window.title):
+        raise RuntimeError("This window has no verified PID and title for scoped actions. Use --view-only to share video.")
+    if not args.view_only:
+        require_unique_window(window)
+
+    with ExitStack() as stack:
+        runtime = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="voxl-window-")))
+        log = stack.enter_context((runtime / "share.log").open("w+"))
+        output_env, output_display = start_display(stack, runtime, window, log)
+        capture = start(
+            stack, [str(CAPTURE), window.xid, output_env["DISPLAY"], output_env["XAUTHORITY"]],
+            os.environ, log, b"VOXL_WINDOW_CAPTURE_READY",
+        )
+        broker = None
+        socket = runtime / "actions.sock"
+        if not args.view_only:
+            title_file = runtime / "approved-title"
+            title_file.touch(mode=0o600)
+            title_file.write_text(window.title, encoding="utf-8")
+            broker = start(stack, [args.actions_python, str(ACTIONS), "serve", "--pid", str(window.pid),
+                                   "--title-file", str(title_file), "--socket", str(socket)],
+                           os.environ, log, b"VOXL_WINDOW_ACTIONS_READY")
+            title_file.unlink()
+        current = inspect_window(window.xid)
+        if (current.pid, current.title) != (window.pid, window.title) or capture.poll() is not None:
+            raise RuntimeError("The selected window changed during setup. Select it again.")
+        if broker is not None:
+            require_unique_window(current)
+
+        password = secrets.token_urlsafe(32)
+        password_file = runtime / "viewer-password"
+        password_file.touch(mode=0o600)
+        password_file.write_text(password + "\n", encoding="ascii")
+        viewer_env = {name: value for name, value in output_env.items()
+                      if not name.startswith(("VOXL_", "SELKIES_"))}
+        viewer_env["VOXL_PASSWORD"] = password
+        viewer_args = [voxl, f"--addr={LOOPBACK}", f"--port={args.port}",
+                              "--basic-auth-user=share", "--enable-basic-auth=true", "--read-only=true",
+                              "--audio-enabled=false", "--microphone-enabled=false", "--file-transfers=none",
+                              "--enable-clipboard=false", "--title=Voxl Window Share"]
+        if args.allowed_host:
+            viewer_args.append("--allowed-hosts=" + ",".join(args.allowed_host))
+        viewer = start(stack, viewer_args, viewer_env, log)
+        url = f"http://{LOOPBACK}:{args.port}/"
+        auth = "Basic " + base64.b64encode(f"share:{password}".encode("ascii")).decode("ascii")
+        wait_until_ready(viewer, lambda: status(args.port) == 401 and status(args.port, auth) == 200, "Voxl")
+
+        info = {"viewer_url": url, "viewer_user": "share", "password_file": str(password_file),
+                "actions_socket": str(socket) if broker is not None else None}
+        if sys.stdout.isatty():
+            print(f"Window share at {url}\nUsername share\nPassword file {password_file}", flush=True)
+            if broker is not None:
+                print(f"Agent action socket {socket}", flush=True)
+        else:
+            print("VOXL_WINDOW_SHARE_READY " + json.dumps(info), flush=True)
+        while output_display.poll() is None and (broker is None or broker.poll() is None):
+            if capture.poll() is not None or viewer.poll() is not None:
+                break
+            time.sleep(0.15)
+    print("Window share ended." if sys.stdout.isatty() else "VOXL_WINDOW_SHARE_ENDED", flush=True)
+
+
+def interrupt(_signum, _frame):
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--window", type=window_id, help="select this window explicitly")
+    parser.add_argument("--view-only", action="store_true", help="omit the scoped action endpoint")
+    parser.add_argument("--port", type=int, default=6903)
+    parser.add_argument("--voxl", default="voxl", help="Voxl executable, defaults to voxl on PATH")
+    parser.add_argument("--actions-python", default="python3", help="Python interpreter with PyGObject for actions")
+    parser.add_argument("--allowed-host", action="append", default=[],
+                        help="add one HTTPS proxy hostname to the viewer allowlist")
+    args = parser.parse_args()
+    if not 1024 <= args.port <= 65535:
+        parser.error("--port must be between 1024 and 65535")
+    if any(not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*", host) for host in args.allowed_host):
+        parser.error("--allowed-host requires an exact hostname")
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGHUP, interrupt)
+    try:
+        share(args)
+    except KeyboardInterrupt:
+        pass
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        parser.exit(1, f"share-window: {error}\n")

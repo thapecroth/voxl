@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""Local capability for supported AT-SPI actions in one approved window."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import stat
+import struct
+import sys
+
+import gi
+
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi, Gio, GLib
+
+
+ACCESSIBLE = "org.a11y.atspi.Accessible"
+ACTION = "org.a11y.atspi.Action"
+EDITABLE_TEXT = "org.a11y.atspi.EditableText"
+DBUS = "org.freedesktop.DBus"
+PROPERTIES = "org.freedesktop.DBus.Properties"
+REGISTRY = "org.a11y.atspi.Registry"
+ROOT_PATH = "/org/a11y/atspi/accessible/root"
+WINDOW_ROLES = {"frame", "window", "dialog", "alert", "file chooser"}
+PRESS_NAMES = {"click", "press", "activate", "toggle"}
+MAX_REQUEST = 16 * 1024
+MAX_RESPONSE = 2 * 1024 * 1024
+MAX_TITLE = 16 * 1024
+MAX_NODES = 600
+MAX_DEPTH = 64
+
+
+class ScopeError(Exception):
+    pass
+
+
+def dbus_call(connection, destination, path, interface, method, arguments=None):
+    return connection.call_sync(
+        destination, path, interface, method, arguments, None,
+        Gio.DBusCallFlags.NONE, 1500, None,
+    ).unpack()
+
+
+class AccessibilityBus:
+    def __init__(self):
+        if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+            raise ScopeError("Start in the approved desktop's D-Bus session.")
+        session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        (address,) = dbus_call(session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress")
+        flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
+        self.connection = Gio.DBusConnection.new_for_address_sync(address, flags, None, None)
+
+    def call(self, ref, interface, method, arguments=None):
+        return dbus_call(self.connection, *ref, interface, method, arguments)[0]
+
+    def property(self, ref, interface, name):
+        return self.call(ref, PROPERTIES, "Get", GLib.Variant("(ss)", (interface, name)))
+
+    def children(self, ref):
+        return [tuple(child) for child in self.call(ref, ACCESSIBLE, "GetChildren")]
+
+    def role(self, ref):
+        return self.call(ref, ACCESSIBLE, "GetRoleName")
+
+    def state(self, ref):
+        return self.call(ref, ACCESSIBLE, "GetState")
+
+    def owner_pid(self, unique_name):
+        return self.call(
+            (DBUS, "/org/freedesktop/DBus"), DBUS, "GetConnectionUnixProcessID",
+            GLib.Variant("(s)", (unique_name,)),
+        )
+
+
+def has_state(bits, state):
+    word, bit = divmod(int(state), 32)
+    return word < len(bits) and bool(bits[word] & (1 << bit))
+
+
+class WindowScope:
+    def __init__(self, bus, pid, title):
+        self.bus = bus
+        matches = []
+        for app in bus.children((REGISTRY, ROOT_PATH)):
+            if not app[0].startswith(":"):
+                continue
+            try:
+                owner_pid = bus.owner_pid(app[0])
+            except GLib.Error:
+                # An unrelated accessibility client can exit during discovery.
+                continue
+            if owner_pid != pid:
+                continue
+            for ref in bus.children(app):
+                if ref[0] == app[0] and bus.role(ref) in WINDOW_ROLES and (
+                    bus.property(ref, ACCESSIBLE, "Name") == title
+                ):
+                    matches.append((app, ref))
+        if len(matches) != 1:
+            raise ScopeError(f"Expected one accessible window for the approved PID and exact title; found {len(matches)}.")
+        self.app, self.root = matches[0]
+        self.targets = {}
+        self.closed = False
+        self.require_live_root()
+
+    def require_live_root(self):
+        if self.closed or self.root not in self.bus.children(self.app):
+            self.closed = True
+            self.targets.clear()
+            raise ScopeError("The approved window closed. Start a new share to select another window.")
+        state = self.bus.state(self.root)
+        if has_state(state, Atspi.StateType.DEFUNCT) or not has_state(state, Atspi.StateType.SHOWING):
+            raise ScopeError("The approved window is no longer visible.")
+
+    def check_ancestry(self, ref):
+        seen = set()
+        for _ in range(MAX_DEPTH):
+            if ref == self.root:
+                return
+            if ref[0] != self.root[0] or ref in seen or self.bus.role(ref) in WINDOW_ROLES:
+                break
+            seen.add(ref)
+            ref = tuple(self.bus.property(ref, ACCESSIBLE, "Parent"))
+        raise ScopeError("The control is outside the approved window.")
+
+    def press_action(self, ref):
+        count = self.bus.property(ref, ACTION, "NActions")
+        for index in range(min(count, 12)):
+            name = self.bus.call(ref, ACTION, "GetName", GLib.Variant("(i)", (index,)))
+            if name.casefold() in PRESS_NAMES:
+                return index
+        return None
+
+    def controls(self):
+        self.require_live_root()
+        pending = list(reversed(self.bus.children(self.root)))
+        seen = {self.root}
+        old_handles = {ref: token for token, ref in self.targets.items()}
+        targets = {}
+        listed = []
+        while pending and len(seen) < MAX_NODES:
+            ref = pending.pop()
+            if ref[0] != self.root[0] or ref in seen:
+                continue
+            seen.add(ref)
+            role = self.bus.role(ref)
+            if role in WINDOW_ROLES:
+                continue
+            state = self.bus.state(ref)
+            if has_state(state, Atspi.StateType.DEFUNCT) or not has_state(state, Atspi.StateType.SHOWING):
+                continue
+            interfaces = self.bus.call(ref, ACCESSIBLE, "GetInterfaces")
+            supported = []
+            if has_state(state, Atspi.StateType.ENABLED):
+                if ACTION in interfaces and self.press_action(ref) is not None:
+                    supported.append("press")
+                if EDITABLE_TEXT in interfaces and has_state(state, Atspi.StateType.EDITABLE):
+                    supported.append("set-text")
+            if supported:
+                self.check_ancestry(ref)
+                handle = old_handles.get(ref) or secrets.token_hex(12)
+                targets[handle] = ref
+                listed.append({
+                    "handle": handle,
+                    "role": role,
+                    "name": self.bus.property(ref, ACCESSIBLE, "Name")[:200],
+                    "actions": supported,
+                })
+            pending.extend(reversed(self.bus.children(ref)))
+        self.require_live_root()
+        self.targets = targets
+        return {"controls": listed, "truncated": bool(pending)}
+
+    def act(self, operation, handle, text=None):
+        self.require_live_root()
+        ref = self.targets.get(handle)
+        if ref is None:
+            raise ScopeError("Unknown control handle. List controls in this share first.")
+        self.check_ancestry(ref)
+        state = self.bus.state(ref)
+        if has_state(state, Atspi.StateType.DEFUNCT) or not (
+            has_state(state, Atspi.StateType.SHOWING) and has_state(state, Atspi.StateType.ENABLED)
+        ):
+            raise ScopeError("The control is unavailable.")
+        interfaces = self.bus.call(ref, ACCESSIBLE, "GetInterfaces")
+        if operation == "press" and ACTION in interfaces:
+            index = self.press_action(ref)
+            if index is None:
+                raise ScopeError("This control does not support a press action.")
+            method = "DoAction"
+            interface = ACTION
+            arguments = GLib.Variant("(i)", (index,))
+        elif operation == "set-text" and EDITABLE_TEXT in interfaces and has_state(state, Atspi.StateType.EDITABLE):
+            method = "SetTextContents"
+            interface = EDITABLE_TEXT
+            arguments = GLib.Variant("(s)", (text,))
+        else:
+            raise ScopeError("This control does not support that scoped action.")
+        # Resolve membership again immediately before invoking a semantic action.
+        self.check_ancestry(ref)
+        self.require_live_root()
+        if not self.bus.call(ref, interface, method, arguments):
+            raise ScopeError("The application did not accept the scoped action.")
+        return {"action": operation, "handle": handle}
+
+
+def parse_request(raw):
+    try:
+        request = json.loads(raw)
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        raise ScopeError("Invalid JSON request.") from exc
+    if not isinstance(request, dict):
+        raise ScopeError("Invalid request.")
+    op = request.get("op")
+    if op == "list" and set(request) == {"op"}:
+        return op, None, None
+    handle = request.get("handle")
+    if not isinstance(handle, str) or len(handle) != 24:
+        raise ScopeError("A valid control handle is required.")
+    if op == "press" and set(request) == {"op", "handle"}:
+        return op, handle, None
+    text = request.get("text")
+    if op == "set-text" and set(request) == {"op", "handle", "text"} and isinstance(text, str):
+        try:
+            valid_text = len(text.encode("utf-8")) <= 4096 and "\0" not in text
+        except UnicodeError:
+            valid_text = False
+        if valid_text:
+            return op, handle, text
+    raise ScopeError("Unsupported scoped command or arguments.")
+
+
+def read_message(connection, limit):
+    with connection.makefile("rb") as source:
+        raw = source.readline(limit + 1)
+    if not raw.endswith(b"\n") or len(raw) > limit:
+        raise ScopeError("Missing or oversized message.")
+    return raw
+
+
+def write_message(connection, message):
+    connection.sendall(json.dumps(message, ensure_ascii=True, separators=(",", ":")).encode() + b"\n")
+
+
+def handle_connection(connection, scope):
+    connection.settimeout(2)
+    credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+    _, uid, _ = struct.unpack("3i", credentials)
+    try:
+        if uid != os.getuid():
+            raise ScopeError("Only the share owner's local account can use this socket.")
+        op, handle, text = parse_request(read_message(connection, MAX_REQUEST))
+        result = scope.controls() if op == "list" else scope.act(op, handle, text)
+        response = {"ok": True, **result}
+    except ScopeError as exc:
+        response = {"ok": False, "error": str(exc)}
+    except GLib.Error:
+        response = {"ok": False, "error": "The approved window or control is unavailable."}
+    write_message(connection, response)
+
+
+def socket_path(raw):
+    path = Path(raw)
+    if not path.is_absolute() or len(os.fsencode(path)) > 107:
+        raise ScopeError("Use an absolute Unix socket path no longer than 107 bytes.")
+    info = path.parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ScopeError("The socket parent must be a mode-0700 directory owned by the share owner.")
+    return path
+
+
+def read_title(path):
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as source:
+        info = os.fstat(source.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600
+        ):
+            raise ScopeError("The title file must be a regular mode-0600 file owned by the share owner.")
+        raw = source.read(MAX_TITLE + 1)
+    if not raw or len(raw) > MAX_TITLE or b"\0" in raw:
+        raise ScopeError("The title file must contain a nonempty UTF-8 title of at most 16 KiB and no NUL.")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeError as exc:
+        raise ScopeError("The title file does not contain valid UTF-8.") from exc
+
+
+def serve(args):
+    path = socket_path(args.serve_socket)
+    title = args.title if args.title_file is None else read_title(args.title_file)
+    scope = WindowScope(AccessibilityBus(), args.pid, title)
+    stopping = False
+
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    os.umask(0o077)
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(os.fspath(path))
+        identity = path.lstat()
+        try:
+            path.chmod(0o600)
+            listener.listen(4)
+            listener.settimeout(0.25)
+            print("VOXL_WINDOW_ACTIONS_READY", flush=True)
+            while not stopping:
+                try:
+                    connection, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with connection:
+                    try:
+                        handle_connection(connection, scope)
+                    except OSError:
+                        continue
+        finally:
+            try:
+                info = path.lstat()
+                if (info.st_dev, info.st_ino) == (identity.st_dev, identity.st_ino):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+    return 0
+
+
+def client(args):
+    path = socket_path(args.action_socket)
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(30)
+        connection.connect(os.fspath(path))
+        request = {"op": args.operation}
+        if args.operation != "list":
+            request["handle"] = args.handle
+        if args.operation == "set-text":
+            request["text"] = args.text
+        write_message(connection, request)
+        response = json.loads(read_message(connection, MAX_RESPONSE))
+    print(json.dumps(response, ensure_ascii=True, indent=2))
+    return 0 if response.get("ok") else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--socket", dest="action_socket", help="approved local share socket")
+    commands = parser.add_subparsers(dest="operation", required=True)
+    server = commands.add_parser("serve", help="pin a unique desktop window")
+    server.add_argument("--pid", required=True, type=int)
+    identity = server.add_mutually_exclusive_group(required=True)
+    identity.add_argument("--title", help="exact title of the approved window")
+    identity.add_argument("--title-file", help="read the title verbatim from a private mode-0600 file")
+    server.add_argument("--socket", dest="serve_socket", required=True)
+    commands.add_parser("list", help="list supported controls in the approved window")
+    commands.add_parser("press", help="invoke a control's semantic press action").add_argument("handle")
+    edit = commands.add_parser("set-text", help="replace a control's editable text")
+    edit.add_argument("handle")
+    edit.add_argument("text")
+    args = parser.parse_args()
+    try:
+        if args.operation == "serve":
+            return serve(args)
+        if not args.action_socket:
+            parser.error("--socket is required before the operation")
+        return client(args)
+    except (ScopeError, OSError, ValueError, GLib.Error) as exc:
+        print(f"voxl-window: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
